@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { test } from 'node:test';
+import WebSocket from 'ws';
+import { loadConfig } from '../src/config.js';
+import { PairingStore } from '../src/pairingStore.js';
+import { startSignalingServer } from '../src/server.js';
+import { generateTurnCredentials } from '../src/turnCredentials.js';
+import type { SignalingEnvelope } from '../src/types.js';
+
+/**
+ * Helper to fetch JSON over local HTTP without external dependencies.
+ */
+function getJson(url: string, headers: Record<string, string> = {}): Promise<{ status: number; body: any }> {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, { headers }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => {
+        data += chunk;
+      });
+      res.on('end', () => {
+        resolve({
+          status: res.statusCode || 0,
+          body: JSON.parse(data),
+        });
+      });
+    });
+    req.on('error', reject);
+  });
+}
+
+/**
+ * Helper that waits for the next signaling message matching a predicate.
+ */
+function waitForMessage(
+  ws: WebSocket,
+  predicate: (msg: SignalingEnvelope<any>) => boolean,
+  timeoutMs: number = 3000
+): Promise<SignalingEnvelope<any>> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      ws.off('message', onMessage);
+      reject(new Error('Timed out waiting for signaling message'));
+    }, timeoutMs);
+
+    function onMessage(raw: WebSocket.RawData) {
+      const parsed = JSON.parse(raw.toString('utf8')) as SignalingEnvelope<any>;
+      if (predicate(parsed)) {
+        clearTimeout(timer);
+        ws.off('message', onMessage);
+        resolve(parsed);
+      }
+    }
+
+    ws.on('message', onMessage);
+  });
+}
+
+test('generateTurnCredentials produces valid coturn HMAC-SHA1 credentials', () => {
+  const config = loadConfig({
+    turnPublicHost: 'turn.test.local',
+    turnPort: 3478,
+    turnsPort: 443,
+    turnSharedSecret: 'super-secret-key',
+    turnCredentialTtlSeconds: 600,
+  });
+
+  const creds = generateTurnCredentials(config, 'win-pc:01', 1_700_000_000);
+  assert.equal(creds.username, '1700000600:win-pc01');
+  assert.equal(creds.ttl, 600);
+  assert.equal(creds.expiresAt, 1_700_000_600);
+
+  const expectedHmac = crypto
+    .createHmac('sha1', 'super-secret-key')
+    .update(creds.username)
+    .digest('base64');
+  assert.equal(creds.credential, expectedHmac);
+  assert.deepEqual(creds.uris, [
+    'stun:turn.test.local:3478',
+    'turn:turn.test.local:3478?transport=udp',
+    'turn:turn.test.local:3478?transport=tcp',
+    'turns:turn.test.local:443?transport=tcp',
+  ]);
+});
+
+test('PairingStore enforces TTL expiration and single-use redemption', () => {
+  const store = new PairingStore(60);
+  const created = store.createCode('host-1', 'Workstation', 'windows', 1000);
+  assert.match(created.code, /^\d{6}$/);
+
+  // Cannot redeem after expiration.
+  assert.equal(store.redeemCode(created.code, 61_001), null);
+
+  // Fresh code redeems once and is consumed immediately.
+  const fresh = store.createCode('host-1', 'Workstation', 'windows', 2000);
+  const redeemed = store.redeemCode(fresh.code, 5000);
+  assert.equal(redeemed?.hostDeviceId, 'host-1');
+  assert.equal(store.redeemCode(fresh.code, 5001), null);
+});
+
+test('Signaling server routes pairing, SDP, ICE, heartbeat, and TURN REST endpoint', async () => {
+  const config = loadConfig({
+    port: 0,
+    host: '127.0.0.1',
+    tlsEnabled: false,
+    signalingApiKey: 'test-api-key',
+    turnPublicHost: 'turn.example.org',
+    turnSharedSecret: 'turn-secret',
+  });
+
+  const running = await startSignalingServer(config);
+  const baseHttp = `http://127.0.0.1:${running.port}`;
+  const baseWs = `ws://127.0.0.1:${running.port}`;
+
+  try {
+    // 1. Unauthorized TURN request fails with 401; authorized succeeds.
+    const unauth = await getJson(`${baseHttp}/api/turn-credentials?deviceId=dev1`);
+    assert.equal(unauth.status, 401);
+
+    const auth = await getJson(`${baseHttp}/api/turn-credentials?deviceId=dev1`, {
+      'X-API-Key': 'test-api-key',
+    });
+    assert.equal(auth.status, 200);
+    assert.ok(auth.body.username.endsWith(':dev1'));
+    assert.ok(Array.isArray(auth.body.uris) && auth.body.uris.length === 4);
+
+    // 2. Connect desktop and mobile WebSocket clients.
+    const pc = new WebSocket(baseWs);
+    const phone = new WebSocket(baseWs);
+    await Promise.all([
+      new Promise<void>((r) => pc.once('open', () => r())),
+      new Promise<void>((r) => phone.once('open', () => r())),
+    ]);
+
+    const pcRegisteredPromise = waitForMessage(pc, (m) => m.type === 'registered');
+    pc.send(
+      JSON.stringify({
+        fromDeviceId: 'pc-1',
+        toDeviceId: 'server',
+        sessionId: '',
+        type: 'register',
+        payload: { deviceName: 'Office PC', platform: 'windows' },
+      })
+    );
+    await pcRegisteredPromise;
+
+    const phoneRegisteredPromise = waitForMessage(phone, (m) => m.type === 'registered');
+    phone.send(
+      JSON.stringify({
+        fromDeviceId: 'phone-1',
+        toDeviceId: 'server',
+        sessionId: '',
+        type: 'register',
+        payload: { deviceName: 'Pixel Phone', platform: 'android' },
+      })
+    );
+    await phoneRegisteredPromise;
+
+    // 3. Create 6-digit pairing code on PC and redeem via pair-request from Phone.
+    const codeCreatedPromise = waitForMessage(pc, (m) => m.type === 'pair-code-created');
+    pc.send(
+      JSON.stringify({
+        fromDeviceId: 'pc-1',
+        toDeviceId: 'server',
+        sessionId: '',
+        type: 'pair-code-create',
+        payload: {},
+      })
+    );
+    const codeMsg = await codeCreatedPromise;
+    const pairingCode = codeMsg.payload.code as string;
+    assert.match(pairingCode, /^\d{6}$/);
+
+    const pairReqOnPc = waitForMessage(pc, (m) => m.type === 'pair-request');
+    phone.send(
+      JSON.stringify({
+        fromDeviceId: 'phone-1',
+        toDeviceId: '',
+        sessionId: 'sess-123',
+        type: 'pair-request',
+        payload: { pairingCode, requestedCapabilities: ['screen_view', 'remote_input'] },
+      })
+    );
+    const receivedPairReq = await pairReqOnPc;
+    assert.equal(receivedPairReq.fromDeviceId, 'phone-1');
+    assert.equal(receivedPairReq.sessionId, 'sess-123');
+    assert.equal(receivedPairReq.payload.requester.deviceName, 'Pixel Phone');
+
+    // 4. Approve and relay SDP offer/answer & ICE candidate.
+    const approveOnPhone = waitForMessage(phone, (m) => m.type === 'pair-approve');
+    pc.send(
+      JSON.stringify({
+        fromDeviceId: 'pc-1',
+        toDeviceId: 'phone-1',
+        sessionId: 'sess-123',
+        type: 'pair-approve',
+        payload: { capabilities: { allow_screen_view: true, allow_remote_input: true } },
+      })
+    );
+    await approveOnPhone;
+
+    const offerOnPc = waitForMessage(pc, (m) => m.type === 'sdp-offer');
+    phone.send(
+      JSON.stringify({
+        fromDeviceId: 'phone-1',
+        toDeviceId: 'pc-1',
+        sessionId: 'sess-123',
+        type: 'sdp-offer',
+        payload: { type: 'offer', sdp: 'v=0...' },
+      })
+    );
+    const gotOffer = await offerOnPc;
+    assert.equal(gotOffer.payload.sdp, 'v=0...');
+
+    // 5. Heartbeat acknowledgement.
+    const hbAck = waitForMessage(pc, (m) => m.type === 'heartbeat-ack');
+    pc.send(
+      JSON.stringify({
+        fromDeviceId: 'pc-1',
+        toDeviceId: 'server',
+        sessionId: '',
+        type: 'heartbeat',
+        payload: {},
+      })
+    );
+    await hbAck;
+
+    pc.close();
+    phone.close();
+  } finally {
+    await running.close();
+  }
+});

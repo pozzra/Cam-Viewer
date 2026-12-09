@@ -1,0 +1,55 @@
+# ==============================================================================
+# Remote Device-to-Device Infrastructure Stack
+# Runs:
+#   1. coturn (STUN + TURN UDP/TCP + TURNS TLS on port 443 fallback)
+#   2. signaling-server (Node.js + TypeScript WSS + REST /api/turn-credentials)
+# ==============================================================================
+
+services:
+  coturn:
+    image: coturn/coturn:4.6.2
+    container_name: remote-d2d-coturn
+    restart: unless-stopped
+    # Host networking is strongly recommended for coturn so relayed media ports
+    # do not incur Docker NAT/iptables overhead across thousands of ephemeral UDP ports.
+    network_mode: host
+    env_file:
+      - .env
+    volumes:
+      - ./coturn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./certs:/etc/coturn/certs:ro
+    command:
+      - "-c"
+      - "/etc/coturn/turnserver.conf"
+      - "--static-auth-secret=${TURN_SHARED_SECRET}"
+      - "--realm=${TURN_REALM:-remote-d2d.local}"
+      - "--external-ip=${TURN_PUBLIC_HOST}"
+      - "--listening-port=${TURN_PORT:-3478}"
+      - "--tls-listening-port=${TURNS_PORT:-443}"
+
+  signaling:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+    container_name: remote-d2d-signaling
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8443}:${PORT:-8443}"
+    volumes:
+      - ./certs:/app/certs:ro
+    depends_on:
+      - coturn
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const http = process.env.TLS_ENABLED === 'true' ? require('https') : require('http'); const req = http.request({ host: '127.0.0.1', port: process.env.PORT || 8443, path: '/health', rejectUnauthorized: false }, (res) => process.exit(res.statusCode === 200 ? 0 : 1)); req.on('error', () => process.exit(1)); req.end();"
+        ]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

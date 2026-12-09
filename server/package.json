@@ -1,0 +1,25 @@
+{
+  "name": "remote-d2d-signaling-server",
+  "version": "1.0.0",
+  "description": "Node.js + TypeScript WebSocket signaling server and HMAC-SHA1 TURN credential service for Remote D2D",
+  "main": "dist/src/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/src/index.js",
+    "dev": "tsx watch src/index.ts",
+    "test": "node --test dist/tests/*.test.js"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
